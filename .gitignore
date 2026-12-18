@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+.pytest_cache/
+settings.json
+browser_profile/
+work/
+cache/
+to_translate/
+translations/
+output/
