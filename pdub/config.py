@@ -9,7 +9,7 @@ WORK_DIR = APP_DIR / "work"
 TO_TRANSLATE_DIR = APP_DIR / "to_translate"
 TRANSLATIONS_DIR = APP_DIR / "translations"
 OUTPUT_DIR = APP_DIR / "output"
-PROFILE_DIR = APP_DIR / "browser_profile"
+PROFILE_DIR = APP_DIR / "browser_profiles"
 CACHE_DIR = APP_DIR / "cache" / "tts"
 SETTINGS_FILE = APP_DIR / "settings.json"
 

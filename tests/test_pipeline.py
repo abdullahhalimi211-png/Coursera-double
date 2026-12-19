@@ -181,3 +181,56 @@ def test_cmd_dub_uses_translation_file(tmp_path, monkeypatch):
     outs = cmd_dub(Settings(), str(f), assume_yes=True)
     assert len(outs) == 1 and outs[0].exists()
     assert outs[0].parent == tmp_path / "output" / "Machine Learning" / "Module 01 - Week 1"
+
+
+class _FakeChromium:
+    def __init__(self, missing):
+        self.missing, self.calls = missing, []
+
+    def launch_persistent_context(self, **kw):
+        self.calls.append(kw)
+        if kw.get("channel") in self.missing:
+            raise RuntimeError(f"Chromium distribution '{kw['channel']}' is not found")
+        return object()
+
+
+def _patch_playwright(monkeypatch, missing=()):
+    import playwright.sync_api as api
+    chromium = _FakeChromium(set(missing))
+
+    class PW:
+        def start(self):
+            self.chromium = chromium
+            return self
+
+        def stop(self):
+            pass
+
+    monkeypatch.setattr(api, "sync_playwright", lambda: PW())
+    return chromium
+
+
+@pytest.mark.parametrize("setting", ["auto", "chrome", ""])
+def test_browser_prefers_chrome_and_never_edge(tmp_path, monkeypatch, setting):
+    from pdub.coursera import CourseraBrowser
+    chromium = _patch_playwright(monkeypatch)
+    br = CourseraBrowser(tmp_path, setting, log=lambda *_: None).__enter__()
+    assert br.browser_name == "Google Chrome"
+    assert [c.get("channel") for c in chromium.calls] == ["chrome"]
+    assert chromium.calls[0]["user_data_dir"] == str(tmp_path / "chrome")
+
+
+def test_browser_falls_back_to_builtin_when_chrome_missing(tmp_path, monkeypatch):
+    from pdub.coursera import CourseraBrowser
+    chromium = _patch_playwright(monkeypatch, missing={"chrome"})
+    br = CourseraBrowser(tmp_path, "auto", log=lambda *_: None).__enter__()
+    assert br.browser_name == "built-in Chromium browser"
+    assert [c.get("channel") for c in chromium.calls] == ["chrome", None]
+    assert "msedge" not in str(chromium.calls)
+
+
+def test_unknown_browser_setting_is_rejected():
+    from pdub.coursera import CourseraError, browser_order
+    assert browser_order("Edge") == ["msedge"]
+    with pytest.raises(CourseraError):
+        browser_order("firefox")

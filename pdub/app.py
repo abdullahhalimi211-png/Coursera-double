@@ -5,7 +5,7 @@ import json
 import sys
 from pathlib import Path
 
-from . import config, transfile
+from . import __version__, config, transfile
 from .coursera import Course, CourseraBrowser, CourseraError, course_slug
 from .dubbing import dub_lesson, load_lesson, safe_name
 from .media import media_duration
@@ -211,8 +211,8 @@ def cmd_dub(s: config.Settings, path: str | None, assume_yes: bool = False) -> l
 
 
 # ----------------------------------------------------------------------------- entry
-MENU = """
-==================== Coursera Persian Dubber ====================
+MENU = f"""
+=============== Coursera Persian Dubber v{__version__} ===============
   1) Log in to Coursera (opens a browser; you log in yourself)
   2) STAGE 1: Download lessons + create translation file
   3) STAGE 2: Build Persian dub from translated file

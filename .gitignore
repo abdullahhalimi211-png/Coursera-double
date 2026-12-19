@@ -3,6 +3,7 @@ __pycache__/
 .pytest_cache/
 settings.json
 browser_profile/
+browser_profiles/
 work/
 cache/
 to_translate/

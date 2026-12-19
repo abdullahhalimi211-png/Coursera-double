@@ -1,7 +1,7 @@
 """Coursera access through a real browser window in which the user logs in personally.
 
 The program never sees the password: it reuses the logged-in browser session
-(stored in ./browser_profile) to call the same endpoints the Coursera web app uses.
+(stored in ./browser_profiles/<browser>) to call the same endpoints the Coursera web app uses.
 """
 from __future__ import annotations
 
@@ -134,6 +134,27 @@ def pick_video_and_subs(video: dict, resolution: str = "720p", lang: str = "en")
     return mp4, subs
 
 
+BROWSERS = {
+    "chrome": ("chrome", "Google Chrome"),
+    "chromium": (None, "built-in Chromium browser"),
+    "msedge": ("msedge", "Microsoft Edge"),
+}
+_BROWSER_ALIASES = {"": "auto", "auto": "auto", "chrome": "chrome", "google chrome": "chrome",
+                    "chromium": "chromium", "builtin": "chromium", "built-in": "chromium",
+                    "msedge": "msedge", "edge": "msedge", "microsoft edge": "msedge"}
+
+
+def browser_order(setting: str | None) -> list[str]:
+    """Browsers to try, in order. Edge is used only when chosen explicitly."""
+    key = _BROWSER_ALIASES.get((setting or "").strip().lower())
+    if key is None:
+        raise CourseraError(f"Unknown browser_channel '{setting}' in settings.json. "
+                            "Use \"chrome\", \"chromium\" or \"msedge\".")
+    if key in ("auto", "chrome"):
+        return ["chrome", "chromium"]
+    return [key]
+
+
 class CourseraBrowser:
     def __init__(self, profile_dir: Path, channel: str = "auto", headless: bool = False, log=print):
         self.profile_dir = profile_dir
@@ -142,28 +163,34 @@ class CourseraBrowser:
         self.log = log
         self._pw = None
         self.ctx = None
+        self.browser_name = ""
 
     def __enter__(self):
         from playwright.sync_api import sync_playwright
 
+        order = browser_order(self.channel)
         self._pw = sync_playwright().start()
-        self.profile_dir.mkdir(parents=True, exist_ok=True)
-        channels = ["msedge", "chrome", None] if self.channel == "auto" else [self.channel or None]
-        last = None
-        for ch in channels:
+        errors = []
+        for name in order:
+            channel, label = BROWSERS[name]
+            profile = self.profile_dir / name
+            profile.mkdir(parents=True, exist_ok=True)
+            kwargs = dict(user_data_dir=str(profile), headless=self.headless, viewport=None,
+                          args=["--disable-blink-features=AutomationControlled"])
+            if channel:
+                kwargs["channel"] = channel
             try:
-                kwargs = dict(user_data_dir=str(self.profile_dir), headless=self.headless, viewport=None,
-                              args=["--disable-blink-features=AutomationControlled"])
-                if ch:
-                    kwargs["channel"] = ch
                 self.ctx = self._pw.chromium.launch_persistent_context(**kwargs)
-                break
             except Exception as e:
-                last = e
-        if self.ctx is None:
-            self._pw.stop()
-            raise CourseraError(f"Could not start a browser: {last}")
-        return self
+                errors.append(f"{label}: {str(e).strip().splitlines()[0] if str(e).strip() else e}")
+                if name != order[-1]:
+                    self.log(f"Could not open {label}; trying the next browser...")
+                continue
+            self.browser_name = label
+            self.log(f"Browser: {label}")
+            return self
+        self._pw.stop()
+        raise CourseraError("Could not start a browser.\n  " + "\n  ".join(errors))
 
     def __exit__(self, *exc):
         try:
