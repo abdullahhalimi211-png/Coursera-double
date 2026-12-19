@@ -7,9 +7,10 @@ from pathlib import Path
 
 from . import __version__, config, transfile
 from .coursera import Course, CourseraBrowser, CourseraError, course_slug
-from .dubbing import dub_lesson, load_lesson, safe_name
-from .media import media_duration
+from .dubbing import dub_lesson, load_lesson, load_segments, safe_name
+from .media import has_audio, media_duration
 from .subtitles import build_segments, parse_subtitles
+from .voices import VoiceAnalysis
 
 
 def parse_selection(text: str, count: int) -> list[int]:
@@ -90,6 +91,7 @@ def cmd_fetch(s: config.Settings, url: str | None, modules_sel: str | None, vide
             ldir = course_dir / key
             print(f"\n[{n}/{len(picked)}] Module {m.index} · Video {v.index}: {v.name}")
             video, subs = ldir / "video.mp4", ldir / "en.vtt"
+            segment_file = ldir / "segments.json"
             try:
                 if not (video.exists() and subs.exists()):
                     mp4_url, vtt_url = br.video_urls(course, v.item_id, s.video_resolution)
@@ -107,13 +109,18 @@ def cmd_fetch(s: config.Settings, url: str | None, modules_sel: str | None, vide
             except CourseraError as e:
                 print(f"    ! {e}")
                 continue
-            segs = build_segments(parse_subtitles(subs.read_text(encoding="utf-8", errors="replace")),
-                                  s.max_segment_seconds)
+            if segment_file.exists():
+                # Keep segment IDs stable for translations created by older versions.
+                segs = load_segments(segment_file)
+            else:
+                analysis = VoiceAnalysis.from_video(video) if s.auto_voice and has_audio(video) else None
+                segs = build_segments(parse_subtitles(subs.read_text(encoding="utf-8", errors="replace")),
+                                      s.max_segment_seconds, voice_for=analysis.guess if analysis else None)
+                segment_file.write_text(json.dumps([x.to_dict() for x in segs], ensure_ascii=False, indent=1),
+                                        encoding="utf-8")
             meta = {"key": key, "course_slug": slug, "course_name": course.name, "module_index": m.index,
                     "module_name": m.name, "video_index": v.index, "item_id": v.item_id, "title": v.name}
             (ldir / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-            (ldir / "segments.json").write_text(json.dumps([x.to_dict() for x in segs], ensure_ascii=False,
-                                                           indent=1), encoding="utf-8")
             title = f"Module {m.index} › {v.index:02d}. {v.name}"
             exported.append((key, title, segs, media_duration(video)))
             print(f"    OK: {len(segs)} sentences")
@@ -180,7 +187,7 @@ def cmd_dub(s: config.Settings, path: str | None, assume_yes: bool = False) -> l
         meta, segs = load_lesson(ldir)
         ids = {x.id for x in segs}
         missing = [i for i in ids if not lt.fa.get(i, "").strip()]
-        unknown = [i for i in lt.fa if i not in ids]
+        unknown = sorted((lt.fa.keys() | lt.voices.keys()) - ids)
         print(f"- {meta['title']}: {len(ids) - len(missing)}/{len(ids)} sentences translated")
         if unknown:
             print(f"    ! numbers not in this lesson (ignored): {unknown[:10]}")
@@ -201,10 +208,13 @@ def cmd_dub(s: config.Settings, path: str | None, assume_yes: bool = False) -> l
         out_dir = (config.OUTPUT_DIR / safe_name(meta["course_name"]) /
                    safe_name(f"Module {meta['module_index']:02d} - {meta['module_name']}"))
         print(f"\n[{n}/{len(plan)}] Dubbing: {meta['title']}")
-        rep = dub_lesson(ldir, lt.fa, tts, s, out_dir, log=lambda *_: None)
+        rep = dub_lesson(ldir, lt.fa, tts, s, out_dir, log=lambda *_: None, voice_overrides=lt.voices)
         print(f"    -> {rep.output}")
         if rep.late:
             print(f"    note: {len(rep.late)} sentences ran long; see the sync report next to the video.")
+        if rep.uncertain_voices:
+            print(f"    note: Used the default voice for {len(rep.uncertain_voices)} uncertain sentences;"
+                  " see the sync report.")
         outputs.append(rep.output)
     print("\nSTAGE 2 DONE. Dubbed videos are in:", config.OUTPUT_DIR)
     return outputs
@@ -258,9 +268,9 @@ def main(argv: list[str] | None = None) -> int:
                         cmd_dub(s, None)
                     elif c == "4":
                         break
-                except (CourseraError, ValueError, RuntimeError) as e:
+                except (CourseraError, ValueError, RuntimeError, OSError) as e:
                     print(f"\nERROR: {e}")
-    except (CourseraError, ValueError, RuntimeError) as e:
+    except (CourseraError, ValueError, RuntimeError, OSError) as e:
         print(f"ERROR: {e}")
         return 1
     except KeyboardInterrupt:

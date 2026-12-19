@@ -2,11 +2,16 @@ from __future__ import annotations
 
 import html
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
+
+from .voices import VoiceKind
 
 _TS = r"(?:(\d+):)?(\d{1,2}):(\d{2})[.,](\d{1,3})"
 _CUE_LINE = re.compile(_TS + r"\s*-->\s*" + _TS)
 _TAG = re.compile(r"<[^>]+>")
+_SPEAKER = re.compile(r"<v(?:\.[^ >]+)*\s+([^>]+)>", re.IGNORECASE)
+_TURN = re.compile(r"^\s*>>+\s*")
 _NON_SPEECH = re.compile(r"^\s*(\[[^\]]*\]|\([^)]*\)|♪+[^♪]*♪*)\s*$")
 _SENT_END = re.compile(r"[.?!…][\"')\]]*$")
 
@@ -16,6 +21,8 @@ class Cue:
     start: float
     end: float
     text: str
+    speaker: str | None = None
+    new_turn: bool = False
 
 
 @dataclass
@@ -49,30 +56,46 @@ def parse_subtitles(text: str) -> list[Cue]:
                 continue
             start = _secs(*m.groups()[0:4])
             end = _secs(*m.groups()[4:8])
-            body = " ".join(_TAG.sub("", l).strip() for l in lines[i + 1:])
-            body = re.sub(r"\s+", " ", html.unescape(body)).strip()
+            raw_body = " ".join(lines[i + 1:])
+            speaker = _SPEAKER.search(raw_body)
+            body = re.sub(r"\s+", " ", html.unescape(_TAG.sub("", raw_body))).strip()
+            turn = _TURN.match(body)
+            if turn:
+                body = body[turn.end():]
             if body:
-                cues.append(Cue(start, end, body))
+                cues.append(Cue(start, end, body, speaker[1].strip() if speaker else None, bool(turn)))
             break
     cues.sort(key=lambda c: c.start)
     return cues
 
 
-def build_segments(cues: list[Cue], max_seconds: float = 20.0, pause_split: float = 1.2) -> list[Segment]:
+def build_segments(cues: list[Cue], max_seconds: float = 20.0, pause_split: float = 1.2, *,
+                   voice_for: Callable[[float, float], VoiceKind | None] | None = None) -> list[Segment]:
     """Merge caption cues into sentence-level segments suitable for dubbing."""
     speech = [c for c in cues if not _NON_SPEECH.match(c.text)]
     segments: list[Segment] = []
     cur: list[Cue] = []
+    speaker: str | None = None
+    voice: VoiceKind | None = None
 
     def flush():
+        nonlocal voice
         if cur:
             segments.append(Segment(len(segments) + 1, cur[0].start, cur[-1].end,
                                     " ".join(c.text for c in cur)))
             cur.clear()
+            voice = None
 
-    for i, cue in enumerate(speech):
-        if cur and (cue.start - cur[-1].end > pause_split or cue.end - cur[0].start > max_seconds):
+    for cue in speech:
+        next_voice = voice_for(cue.start, cue.end) if voice_for else None
+        speaker_changed = speaker and cue.speaker and cue.speaker != speaker
+        voice_changed = voice and next_voice and voice != next_voice
+        if cur and (cue.new_turn or speaker_changed or voice_changed
+                    or cue.start - cur[-1].end > pause_split or cue.end - cur[0].start > max_seconds):
             flush()
+        if cue.new_turn or cue.speaker:
+            speaker = cue.speaker
+        voice = next_voice or voice
         cur.append(cue)
         if _SENT_END.search(cue.text):
             flush()

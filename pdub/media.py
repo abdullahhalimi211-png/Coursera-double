@@ -43,8 +43,11 @@ def has_audio(path: Path) -> bool:
     return "Audio:" in proc.stderr.decode("utf-8", "replace")
 
 
-def decode_audio(path: Path, sr: int = SR) -> np.ndarray:
-    raw = run_ffmpeg(["-i", str(path), "-vn", "-ac", "1", "-ar", str(sr), "-f", "f32le", "-"])
+def decode_audio(path: Path, sr: int = SR, *, audio_stream: int | None = None) -> np.ndarray:
+    args = ["-i", str(path)]
+    if audio_stream is not None:
+        args += ["-map", f"0:a:{audio_stream}"]
+    raw = run_ffmpeg([*args, "-vn", "-ac", "1", "-ar", str(sr), "-f", "f32le", "-"])
     return np.frombuffer(raw, dtype=np.float32).copy()
 
 

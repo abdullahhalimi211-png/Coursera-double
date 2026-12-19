@@ -15,11 +15,12 @@ import re
 from dataclasses import dataclass, field
 
 from .subtitles import Segment, fmt_ts
+from .voices import VoiceKind
 
 MAGIC = "#PDUB v1"
 _LESSON = re.compile(r"^\s*={3,}\s*LESSON\s*\|\s*([^|]+?)\s*(?:\|(.*))?$")
 _SEG = re.compile(r"^\s*\[(\d+)\]")
-_FIELD = re.compile(r"^\s*(EN|FA)\s*[:：]\s?(.*)$", re.I)
+_FIELD = re.compile(r"^\s*(EN|FA|VOICE)\s*[:：]\s?(.*)$", re.I)
 
 INSTRUCTIONS = """\
 # ---------------------------------------------------------------------------
@@ -36,6 +37,7 @@ class LessonTranslation:
     title: str = ""
     fa: dict[int, str] = field(default_factory=dict)
     en: dict[int, str] = field(default_factory=dict)
+    voices: dict[int, VoiceKind] = field(default_factory=dict)
 
 
 def export(course_slug: str, course_name: str, lessons: list[tuple[str, str, list[Segment], float]]) -> str:
@@ -85,6 +87,14 @@ def parse(text: str) -> tuple[str | None, list[LessonTranslation]]:
         m = _FIELD.match(line)
         if m:
             target = m.group(1).upper()
+            if target == "VOICE":
+                kind = m.group(2).strip().lower()
+                if kind == "male" or kind == "female":
+                    cur.voices[seg_id] = kind
+                else:
+                    raise ValueError(f"{cur.key} [{seg_id:04d}]: VOICE must be male or female.")
+                target = None
+                continue
             store = cur.fa if target == "FA" else cur.en
             store[seg_id] = m.group(2).strip()
             continue

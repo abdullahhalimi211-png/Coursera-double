@@ -27,6 +27,7 @@ class Settings:
     max_segment_seconds: float = 20.0
     tts_parallel_requests: int = 4
     browser_channel: str = "auto"
+    auto_voice: bool = True
 
 
 def load_settings(path: Path = SETTINGS_FILE) -> Settings:

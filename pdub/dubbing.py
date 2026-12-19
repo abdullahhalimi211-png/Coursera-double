@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import math
 import re
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -12,6 +13,8 @@ import numpy as np
 from . import media
 from .config import Settings
 from .subtitles import Segment, fmt_ts, to_srt
+from .tts import SpeechSynthesizer
+from .voices import VOICES, VoiceAnalysis, VoiceKind
 
 SR = media.SR
 
@@ -23,6 +26,7 @@ class DubReport:
     sped_up: int = 0
     late: list[tuple[int, float]] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    uncertain_voices: list[int] = field(default_factory=list)
 
     def text(self) -> str:
         lines = [f"Output: {self.output}", f"Sentences dubbed: {self.placed}",
@@ -30,6 +34,10 @@ class DubReport:
         if self.late:
             lines.append("Sentences that could not fit their time (consider a shorter translation):")
             lines += [f"  [{sid:04d}] ran over by {sec:.1f}s" for sid, sec in self.late]
+        if self.uncertain_voices:
+            ids = ", ".join(f"[{sid:04d}]" for sid in self.uncertain_voices)
+            lines.append(f"Unclear or missing original speech; used the default voice: {ids}")
+            lines.append("To correct a voice, add VOICE: male or VOICE: female below its FA line.")
         lines += self.notes
         return "\n".join(lines) + "\n"
 
@@ -40,17 +48,20 @@ def safe_name(name: str, limit: int = 90) -> str:
     return name[:limit] or "untitled"
 
 
+def load_segments(path: Path) -> list[Segment]:
+    return [Segment.from_dict(row) for row in json.loads(path.read_text(encoding="utf-8"))]
+
+
 def load_lesson(lesson_dir: Path) -> tuple[dict, list[Segment]]:
     meta = json.loads((lesson_dir / "meta.json").read_text(encoding="utf-8"))
-    segs = [Segment.from_dict(d) for d in json.loads((lesson_dir / "segments.json").read_text(encoding="utf-8"))]
-    return meta, segs
+    return meta, load_segments(lesson_dir / "segments.json")
 
 
-def build_voice_track(segments: list[Segment], fa: dict[int, str], tts, s: Settings,
-                      total: float, report: DubReport, log=print) -> tuple[np.ndarray, list[tuple[float, float, str]]]:
-    items = [seg for seg in segments if fa.get(seg.id, "").strip()]
+def build_voice_track(items: list[Segment], fa: dict[int, str], tts: SpeechSynthesizer, s: Settings,
+                      total: float, report: DubReport, log=print, *,
+                      voices: Mapping[int, str]) -> tuple[np.ndarray, list[tuple[float, float, str]]]:
     with ThreadPoolExecutor(max(1, s.tts_parallel_requests)) as ex:
-        first = list(ex.map(lambda seg: tts.synthesize(fa[seg.id], 0), items))
+        first = list(ex.map(lambda seg: tts.synthesize(fa[seg.id].strip(), voice=voices[seg.id]), items))
 
     track = np.zeros(int((total + 2) * SR), dtype=np.float32)
     placed: list[tuple[float, float, str]] = []
@@ -66,7 +77,7 @@ def build_voice_track(segments: list[Segment], fa: dict[int, str], tts, s: Setti
         if dur > slot * 1.02:
             rate = min(s.max_voice_speedup_percent, math.ceil((dur / slot - 1) * 100) + 3)
             if rate > 0:
-                clip = media.trim_silence(media.decode_audio(tts.synthesize(text, rate)))
+                clip = media.trim_silence(media.decode_audio(tts.synthesize(text, rate, voice=voices[seg.id])))
                 dur = clip.size / SR
                 report.sped_up += 1
         if dur > slot * 1.02 and s.max_extra_tempo > 1.0:
@@ -92,19 +103,36 @@ def build_voice_track(segments: list[Segment], fa: dict[int, str], tts, s: Setti
     return track[:used], placed
 
 
-def dub_lesson(lesson_dir: Path, fa: dict[int, str], tts, s: Settings, out_dir: Path, log=print) -> DubReport:
+def dub_lesson(lesson_dir: Path, fa: dict[int, str], tts: SpeechSynthesizer, s: Settings,
+               out_dir: Path, log=print, *,
+               voice_overrides: Mapping[int, VoiceKind] | None = None) -> DubReport:
     meta, segments = load_lesson(lesson_dir)
     report = DubReport()
     video = lesson_dir / "video.mp4"
     total = media.media_duration(video)
+    audio_present = media.has_audio(video)
 
     missing = [seg.id for seg in segments if not fa.get(seg.id, "").strip()]
     if missing:
         report.notes.append("Not translated (left silent): " + ", ".join(f"{m:04d}" for m in missing))
 
-    voice, placed = build_voice_track(segments, fa, tts, s, total, report, log)
+    items = [seg for seg in segments if fa.get(seg.id, "").strip()]
+    overrides = voice_overrides or {}
+    analysis = (VoiceAnalysis.from_video(video)
+                if s.auto_voice and audio_present and any(seg.id not in overrides for seg in items)
+                else None)
+    voices: dict[int, str] = {}
+    for seg in items:
+        kind = overrides.get(seg.id)
+        if kind is None and s.auto_voice:
+            kind = analysis.guess(seg.start, seg.end) if analysis else None
+            if kind is None:
+                report.uncertain_voices.append(seg.id)
+        voices[seg.id] = VOICES[kind] if kind else s.voice
 
-    if s.original_audio_volume_under_persian > 0 and media.has_audio(video):
+    voice, placed = build_voice_track(items, fa, tts, s, total, report, log, voices=voices)
+
+    if s.original_audio_volume_under_persian > 0 and audio_present:
         orig = media.decode_audio(video)
         n = min(orig.size, voice.size)
         voice[:n] += orig[:n] * float(s.original_audio_volume_under_persian)
@@ -131,7 +159,7 @@ def dub_lesson(lesson_dir: Path, fa: dict[int, str], tts, s: Settings, out_dir: 
     for sub in subs:
         args += ["-i", str(sub)]
     args += ["-map", "0:v:0", "-map", "1:a:0"]
-    keep_en = s.keep_english_audio_track and media.has_audio(video)
+    keep_en = s.keep_english_audio_track and audio_present
     if keep_en:
         args += ["-map", "0:a:0"]
     for k in range(len(subs)):
